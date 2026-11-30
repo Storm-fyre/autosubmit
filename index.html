@@ -127,7 +127,7 @@
     <div id="click-feedback" class="feedback"></div>
 
     <div class="hint">
-      Scoped strictly to the bottom prompt bar Run / Stop button. Drag the HUD header to move it anywhere.
+      Includes Custom Prompt Queue with smart Excel-style auto-fill. Drag the HUD header to move it anywhere.
     </div>
   </div>
 
@@ -141,14 +141,22 @@
       }
 
       var isRunning = false;
+      var isCustomMode = false;
       var totalCycles = 3;
       var completedCycles = 0;
+      var activeQueue = [];
       var phase = 'IDLE';
       var ticksInPhase = 0;
       var idleConfirmTicks = 0;
       var loopTimer = null;
       var wakeLockSentinel = null;
       var audioCtx = null;
+
+      var customTotal = 5;
+      var customPrompts = ['', '', '', '', ''];
+      var rowStates = {};
+      var rowDomRefs = [];
+      var lastFocusedRowIdx = 0;
 
       async function engageKeepAlive() {
         try {
@@ -241,7 +249,7 @@
           }
         }
 
-        if (runBtn)  return { state: 'IDLE', btn: runBtn };
+        if (runBtn) return { state: 'IDLE', btn: runBtn };
         if (stopBtn) return { state: 'GENERATING', btn: stopBtn };
         return { state: 'IDLE', btn: null };
       }
@@ -275,6 +283,117 @@
         return true;
       }
 
+      function parseNumericTemplate(str) {
+        var parts = [];
+        var nums = [];
+        var re = /\d+/g;
+        var lastIdx = 0;
+        var m;
+        while ((m = re.exec(str)) !== null) {
+          parts.push(str.slice(lastIdx, m.index));
+          nums.push({
+            raw: m[0],
+            val: parseInt(m[0], 10),
+            pad: (m[0].length > 1 && m[0].charAt(0) === '0') ? m[0].length : 0
+          });
+          lastIdx = m.index + m[0].length;
+        }
+        parts.push(str.slice(lastIdx));
+        return { parts: parts, nums: nums };
+      }
+
+      function formatNum(val, pad) {
+        var s = String(val);
+        if (pad > 0 && val >= 0) {
+          while (s.length < pad) s = '0' + s;
+        }
+        return s;
+      }
+
+      function tryTwoRowDiff(strA, strB) {
+        if (!strA || !strB) return null;
+        var a = parseNumericTemplate(strA);
+        var b = parseNumericTemplate(strB);
+        if (a.nums.length === 0 || a.nums.length !== b.nums.length) return null;
+        for (var i = 0; i < a.parts.length; i++) {
+          if (a.parts[i] !== b.parts[i]) return null;
+        }
+        var steps = [];
+        var hasChange = false;
+        for (var j = 0; j < a.nums.length; j++) {
+          var diff = b.nums[j].val - a.nums[j].val;
+          if (diff !== 0) hasChange = true;
+          steps.push(diff);
+        }
+        if (!hasChange) return null;
+        return function(offset) {
+          var out = b.parts[0];
+          for (var k = 0; k < b.nums.length; k++) {
+            var nextVal = b.nums[k].val + steps[k] * offset;
+            var pad = Math.max(a.nums[k].pad, b.nums[k].pad);
+            out += formatNum(nextVal, pad) + b.parts[k + 1];
+          }
+          return out;
+        };
+      }
+
+      function buildSingleRowGenerator(str) {
+        var t = parseNumericTemplate(str);
+        if (t.nums.length === 0) {
+          return function() { return str; };
+        }
+        var targetIdx = t.nums.length - 1;
+        if (t.nums.length === 1) {
+          targetIdx = 0;
+        } else {
+          var kwRe = /(?:chapter|ch\.?|unit|part|section|sec\.?|module|mod\.?|lesson|topic|step|day|week|month|act|scene|episode|ep\.?|page|pg\.?|p\.?|question|q\.?|item|point|level|stage|phase|round|turn|task|set|batch|vol\.?|volume|no\.?|num\.?|#)\s*[-:.]?\s*$/i;
+          for (var i = 0; i < t.nums.length; i++) {
+            if (kwRe.test(t.parts[i])) {
+              targetIdx = i;
+            }
+          }
+        }
+        return function(offset) {
+          var out = t.parts[0];
+          for (var k = 0; k < t.nums.length; k++) {
+            if (k === targetIdx) {
+              out += formatNum(t.nums[k].val + offset, t.nums[k].pad) + t.parts[k + 1];
+            } else {
+              out += t.nums[k].raw + t.parts[k + 1];
+            }
+          }
+          return out;
+        };
+      }
+
+      function runAutoFill(startIdx, endIdx, useTwoRowFromPrev) {
+        if (endIdx <= startIdx) return 0;
+        var baseStr = (customPrompts[startIdx] || '').trim();
+        if (!baseStr) return 0;
+
+        var gen = null;
+        if (useTwoRowFromPrev && startIdx > 0) {
+          var prevStr = (customPrompts[startIdx - 1] || '').trim();
+          gen = tryTwoRowDiff(prevStr, baseStr);
+        }
+        if (!gen) {
+          gen = buildSingleRowGenerator(baseStr);
+        }
+
+        var filled = 0;
+        for (var r = startIdx + 1; r <= endIdx && r < customTotal; r++) {
+          var val = gen(r - startIdx);
+          customPrompts[r] = val;
+          if (rowDomRefs[r]) {
+            rowDomRefs[r].input.value = val;
+            rowDomRefs[r].handle.style.opacity = val.trim() ? '0.45' : '0';
+          }
+          filled++;
+        }
+        updateCustomSummary();
+        return filled;
+      }
+
       var hud = document.createElement('div');
       hud.id = EXISTING_ID;
       Object.assign(hud.style, {
@@ -293,7 +412,8 @@
         display: 'flex',
         flexDirection: 'column',
         gap: '10px',
-        minWidth: '255px'
+        width: '265px',
+        boxSizing: 'border-box'
       });
 
       var topBar = document.createElement('div');
@@ -393,7 +513,8 @@
         padding: '5px 8px',
         borderRadius: '5px',
         width: '155px',
-        fontSize: '12px'
+        fontSize: '12px',
+        boxSizing: 'border-box'
       });
       row1.appendChild(lblText);
       row1.appendChild(inpText);
@@ -420,7 +541,8 @@
         padding: '5px 8px',
         borderRadius: '5px',
         width: '75px',
-        fontSize: '12px'
+        fontSize: '12px',
+        boxSizing: 'border-box'
       });
       row2.appendChild(lblCount);
       row2.appendChild(inpCount);
@@ -428,6 +550,152 @@
       controlsWrap.appendChild(row1);
       controlsWrap.appendChild(row2);
       hud.appendChild(controlsWrap);
+
+      var toggleCustomBtn = document.createElement('button');
+      toggleCustomBtn.textContent = '▸ Custom Prompts';
+      Object.assign(toggleCustomBtn.style, {
+        backgroundColor: '#1b1e2b',
+        color: '#9aa4bf',
+        border: '1px solid #2e344a',
+        borderRadius: '6px',
+        padding: '6px 10px',
+        fontSize: '12px',
+        fontWeight: '600',
+        cursor: 'pointer',
+        textAlign: 'left',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between'
+      });
+      hud.appendChild(toggleCustomBtn);
+
+      var customWrap = document.createElement('div');
+      Object.assign(customWrap.style, {
+        display: 'none',
+        flexDirection: 'column',
+        gap: '8px'
+      });
+
+      var customToolbar = document.createElement('div');
+      Object.assign(customToolbar.style, {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '6px'
+      });
+
+      var totalGroup = document.createElement('div');
+      Object.assign(totalGroup.style, {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px'
+      });
+      var lblTotal = document.createElement('span');
+      lblTotal.textContent = 'Total:';
+      lblTotal.style.color = '#9aa4bf';
+      lblTotal.style.fontSize = '12px';
+
+      var inpTotal = document.createElement('input');
+      inpTotal.type = 'number';
+      inpTotal.min = '1';
+      inpTotal.max = '50';
+      inpTotal.value = String(customTotal);
+      Object.assign(inpTotal.style, {
+        backgroundColor: '#0f1015',
+        border: '1px solid #363c52',
+        color: '#ffffff',
+        padding: '4px 6px',
+        borderRadius: '5px',
+        width: '56px',
+        fontSize: '12px',
+        boxSizing: 'border-box'
+      });
+      totalGroup.appendChild(lblTotal);
+      totalGroup.appendChild(inpTotal);
+
+      var toolBtnsGroup = document.createElement('div');
+      Object.assign(toolBtnsGroup.style, {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px'
+      });
+
+      var fillBtn = document.createElement('button');
+      fillBtn.textContent = '⬇ Fill';
+      fillBtn.title = 'Smart auto-fill remaining rows';
+      Object.assign(fillBtn.style, {
+        backgroundColor: '#1f2638',
+        color: '#00f0ff',
+        border: '1px solid #2e4057',
+        borderRadius: '5px',
+        padding: '4px 9px',
+        fontSize: '11px',
+        fontWeight: '700',
+        cursor: 'pointer'
+      });
+
+      var clearBtn = document.createElement('button');
+      clearBtn.textContent = 'Clear';
+      Object.assign(clearBtn.style, {
+        backgroundColor: '#1b1e2b',
+        color: '#9aa4bf',
+        border: '1px solid #363c52',
+        borderRadius: '5px',
+        padding: '4px 8px',
+        fontSize: '11px',
+        fontWeight: '600',
+        cursor: 'pointer'
+      });
+
+      toolBtnsGroup.appendChild(fillBtn);
+      toolBtnsGroup.appendChild(clearBtn);
+      customToolbar.appendChild(totalGroup);
+      customToolbar.appendChild(toolBtnsGroup);
+      customWrap.appendChild(customToolbar);
+
+      var tableHeader = document.createElement('div');
+      Object.assign(tableHeader.style, {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px',
+        padding: '0 4px',
+        fontSize: '11px',
+        color: '#6c758f',
+        fontWeight: '700',
+        textTransform: 'uppercase',
+        letterSpacing: '0.4px'
+      });
+      var thNum = document.createElement('span');
+      thNum.textContent = '#';
+      Object.assign(thNum.style, { width: '26px', textAlign: 'center', flexShrink: '0' });
+      var thPrompt = document.createElement('span');
+      thPrompt.textContent = 'Prompt';
+      thPrompt.style.flex = '1';
+      tableHeader.appendChild(thNum);
+      tableHeader.appendChild(thPrompt);
+      customWrap.appendChild(tableHeader);
+
+      var rowsContainer = document.createElement('div');
+      Object.assign(rowsContainer.style, {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '5px',
+        maxHeight: '220px',
+        overflowY: 'auto',
+        paddingRight: '2px'
+      });
+      customWrap.appendChild(rowsContainer);
+
+      var fillTip = document.createElement('div');
+      fillTip.textContent = 'Tip: Drag corner ▪ handle down or click ⬇ Fill (works with 1 or 2 rows)';
+      Object.assign(fillTip.style, {
+        fontSize: '10.5px',
+        color: '#6c758f',
+        lineHeight: '1.35'
+      });
+      customWrap.appendChild(fillTip);
+
+      hud.appendChild(customWrap);
 
       var statusEl = document.createElement('div');
       statusEl.textContent = 'Ready (Watches Stop ➔ Run)';
@@ -454,6 +722,327 @@
 
       document.body.appendChild(hud);
 
+      function getNonEmptyCustomCount() {
+        var count = 0;
+        for (var i = 0; i < customTotal; i++) {
+          if ((customPrompts[i] || '').trim().length > 0) count++;
+        }
+        return count;
+      }
+
+      function updateCustomSummary() {
+        if (isRunning) return;
+        if (isCustomMode) {
+          var cnt = getNonEmptyCustomCount();
+          actionBtn.textContent = '▶ Start Queue (' + cnt + ' ' + (cnt === 1 ? 'turn' : 'turns') + ')';
+          statusEl.textContent = cnt > 0 ? ('Ready (' + cnt + ' custom ' + (cnt === 1 ? 'prompt' : 'prompts') + ' queued)') : 'Add prompts below to queue';
+          statusEl.style.color = cnt > 0 ? '#00e676' : '#9aa4bf';
+        } else {
+          actionBtn.textContent = '▶ Start Auto Go-Ahead';
+          statusEl.textContent = 'Ready (Watches Stop ➔ Run)';
+          statusEl.style.color = '#00e676';
+        }
+      }
+
+      function refreshRowBadge(idx) {
+        var ref = rowDomRefs[idx];
+        if (!ref) return;
+        var st = rowStates[idx];
+        if (st === 'DONE') {
+          ref.badge.textContent = '✓';
+          ref.badge.style.color = '#00e676';
+          ref.input.style.borderColor = '#1f4d36';
+        } else if (st === 'ACTIVE') {
+          ref.badge.textContent = '▶';
+          ref.badge.style.color = '#00f0ff';
+          ref.input.style.borderColor = '#00f0ff';
+          try { ref.row.scrollIntoView({ block: 'nearest' }); } catch (e) {}
+        } else {
+          ref.badge.textContent = String(idx + 1);
+          ref.badge.style.color = '#9aa4bf';
+          ref.input.style.borderColor = '#363c52';
+        }
+      }
+
+      function startHandleDrag(startIdx, e) {
+        if (isRunning) return;
+        e.preventDefault();
+        e.stopPropagation();
+        var currentEndIdx = startIdx;
+
+        function paintSelection() {
+          for (var i = 0; i < rowDomRefs.length; i++) {
+            var inp = rowDomRefs[i].input;
+            if (i === startIdx) {
+              inp.style.outline = '1px solid #00f0ff';
+              inp.style.backgroundColor = '#0f1015';
+            } else if (i > startIdx && i <= currentEndIdx) {
+              inp.style.outline = '1px dashed #00f0ff';
+              inp.style.backgroundColor = '#162436';
+            } else {
+              inp.style.outline = 'none';
+              inp.style.backgroundColor = '#0f1015';
+            }
+          }
+        }
+
+        paintSelection();
+
+        function onMove(ev) {
+          var boxRect = rowsContainer.getBoundingClientRect();
+          if (ev.clientY > boxRect.bottom - 18) {
+            rowsContainer.scrollTop += 10;
+          } else if (ev.clientY < boxRect.top + 18) {
+            rowsContainer.scrollTop -= 10;
+          }
+          var furthest = startIdx;
+          for (var i = startIdx; i < rowDomRefs.length; i++) {
+            var rRect = rowDomRefs[i].row.getBoundingClientRect();
+            if (ev.clientY >= rRect.top) {
+              furthest = i;
+            }
+          }
+          if (furthest !== currentEndIdx) {
+            currentEndIdx = furthest;
+            paintSelection();
+          }
+        }
+
+        function onUp() {
+          document.removeEventListener('mousemove', onMove);
+          document.removeEventListener('mouseup', onUp);
+          for (var i = 0; i < rowDomRefs.length; i++) {
+            rowDomRefs[i].input.style.outline = 'none';
+            rowDomRefs[i].input.style.backgroundColor = '#0f1015';
+          }
+          if (currentEndIdx > startIdx) {
+            var filled = runAutoFill(startIdx, currentEndIdx, true);
+            if (filled > 0) {
+              statusEl.textContent = '✨ Auto-filled rows ' + (startIdx + 2) + '–' + (currentEndIdx + 1);
+              statusEl.style.color = '#00f0ff';
+            }
+          }
+        }
+
+        document.addEventListener('mousemove', onMove);
+        document.addEventListener('mouseup', onUp);
+      }
+
+      function renderCustomRows() {
+        while (customPrompts.length < customTotal) {
+          customPrompts.push('');
+        }
+        while (rowsContainer.firstChild) {
+          rowsContainer.removeChild(rowsContainer.firstChild);
+        }
+        rowDomRefs = [];
+
+        for (var i = 0; i < customTotal; i++) {
+          (function(idx) {
+            var row = document.createElement('div');
+            Object.assign(row.style, {
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px'
+            });
+
+            var badge = document.createElement('span');
+            badge.textContent = String(idx + 1);
+            Object.assign(badge.style, {
+              width: '26px',
+              textAlign: 'center',
+              fontSize: '11px',
+              fontWeight: '700',
+              color: '#9aa4bf',
+              flexShrink: '0',
+              userSelect: 'none'
+            });
+
+            var inpWrap = document.createElement('div');
+            Object.assign(inpWrap.style, {
+              position: 'relative',
+              flex: '1',
+              display: 'flex'
+            });
+
+            var inp = document.createElement('input');
+            inp.type = 'text';
+            inp.value = customPrompts[idx] || '';
+            inp.placeholder = idx === 0 ? 'e.g. Go ahead with chapter 1' : ('Prompt #' + (idx + 1));
+            inp.readOnly = isRunning;
+            Object.assign(inp.style, {
+              width: '100%',
+              backgroundColor: '#0f1015',
+              border: '1px solid #363c52',
+              color: '#ffffff',
+              padding: '5px 16px 5px 8px',
+              borderRadius: '5px',
+              fontSize: '12px',
+              boxSizing: 'border-box'
+            });
+
+            var handle = document.createElement('div');
+            handle.title = 'Drag down to auto-fill';
+            Object.assign(handle.style, {
+              position: 'absolute',
+              right: '2px',
+              bottom: '2px',
+              width: '8px',
+              height: '8px',
+              backgroundColor: '#00f0ff',
+              borderRadius: '1px',
+              cursor: 'crosshair',
+              opacity: inp.value.trim() ? '0.45' : '0',
+              transition: 'opacity 0.12s ease',
+              display: isRunning ? 'none' : 'block'
+            });
+
+            inp.onfocus = function() {
+              lastFocusedRowIdx = idx;
+              if (!isRunning && inp.value.trim()) {
+                handle.style.opacity = '1';
+              }
+            };
+            inp.onblur = function() {
+              handle.style.opacity = inp.value.trim() ? '0.45' : '0';
+            };
+            inp.oninput = function() {
+              customPrompts[idx] = inp.value;
+              rowStates[idx] = '';
+              refreshRowBadge(idx);
+              handle.style.opacity = inp.value.trim() ? '1' : '0';
+              updateCustomSummary();
+            };
+
+            handle.onmouseenter = function() {
+              if (inp.value.trim()) handle.style.opacity = '1';
+            };
+            handle.onmouseleave = function() {
+              if (document.activeElement !== inp) {
+                handle.style.opacity = inp.value.trim() ? '0.45' : '0';
+              }
+            };
+            handle.onmousedown = function(ev) {
+              startHandleDrag(idx, ev);
+            };
+
+            inpWrap.appendChild(inp);
+            inpWrap.appendChild(handle);
+            row.appendChild(badge);
+            row.appendChild(inpWrap);
+            rowsContainer.appendChild(row);
+
+            rowDomRefs.push({ row: row, badge: badge, input: inp, handle: handle });
+            refreshRowBadge(idx);
+          })(i);
+        }
+        updateCustomSummary();
+      }
+
+      function clampHudToViewport() {
+        if (hud.style.left && hud.style.left !== 'auto') {
+          var currentLeft = parseFloat(hud.style.left) || 0;
+          var maxLeft = Math.max(0, window.innerWidth - hud.offsetWidth);
+          if (currentLeft > maxLeft) {
+            hud.style.left = maxLeft + 'px';
+          }
+        }
+      }
+
+      toggleCustomBtn.onclick = function() {
+        if (isRunning) return;
+        isCustomMode = !isCustomMode;
+        if (isCustomMode) {
+          controlsWrap.style.display = 'none';
+          customWrap.style.display = 'flex';
+          toggleCustomBtn.textContent = '▾ Back to Simple Mode';
+          toggleCustomBtn.style.color = '#00f0ff';
+          hud.style.width = '390px';
+          renderCustomRows();
+        } else {
+          customWrap.style.display = 'none';
+          controlsWrap.style.display = 'flex';
+          toggleCustomBtn.textContent = '▸ Custom Prompts';
+          toggleCustomBtn.style.color = '#9aa4bf';
+          hud.style.width = '265px';
+          updateCustomSummary();
+        }
+        clampHudToViewport();
+      };
+
+      inpTotal.oninput = function() {
+        var n = parseInt(inpTotal.value, 10);
+        if (!isNaN(n) && n >= 1 && n <= 50) {
+          customTotal = n;
+          renderCustomRows();
+        }
+      };
+      inpTotal.onchange = function() {
+        var n = parseInt(inpTotal.value, 10);
+        if (isNaN(n) || n < 1) n = 1;
+        if (n > 50) n = 50;
+        customTotal = n;
+        inpTotal.value = String(n);
+        renderCustomRows();
+      };
+
+      fillBtn.onclick = function() {
+        if (isRunning) return;
+        var anchor = -1;
+        if (lastFocusedRowIdx >= 0 && lastFocusedRowIdx < customTotal && (customPrompts[lastFocusedRowIdx] || '').trim()) {
+          anchor = lastFocusedRowIdx;
+        } else {
+          for (var i = customTotal - 1; i >= 0; i--) {
+            if ((customPrompts[i] || '').trim()) {
+              anchor = i;
+              break;
+            }
+          }
+        }
+
+        if (anchor === -1) {
+          statusEl.textContent = '⚠ Type a prompt in row 1 first';
+          statusEl.style.color = '#ffbe0b';
+          return;
+        }
+
+        var filled = 0;
+        if (anchor > 0 && tryTwoRowDiff((customPrompts[anchor - 1] || '').trim(), (customPrompts[anchor] || '').trim())) {
+          filled = runAutoFill(anchor, customTotal - 1, true);
+        } else if (anchor === 0 && customTotal > 2 && tryTwoRowDiff((customPrompts[0] || '').trim(), (customPrompts[1] || '').trim())) {
+          filled = runAutoFill(1, customTotal - 1, true);
+        } else {
+          filled = runAutoFill(anchor, customTotal - 1, false);
+        }
+
+        if (filled > 0) {
+          statusEl.textContent = '✨ Smart-filled ' + filled + ' ' + (filled === 1 ? 'row' : 'rows');
+          statusEl.style.color = '#00f0ff';
+        } else {
+          statusEl.textContent = 'Already at the last row (increase Total to add more)';
+          statusEl.style.color = '#ffbe0b';
+        }
+      };
+
+      clearBtn.onclick = function() {
+        if (isRunning) return;
+        for (var i = 0; i < customTotal; i++) {
+          customPrompts[i] = '';
+          rowStates[i] = '';
+        }
+        lastFocusedRowIdx = 0;
+        renderCustomRows();
+      };
+
+      function setCustomInputsEditable(editable) {
+        customToolbar.style.display = editable ? 'flex' : 'none';
+        fillTip.style.display = editable ? 'block' : 'none';
+        for (var i = 0; i < rowDomRefs.length; i++) {
+          rowDomRefs[i].input.readOnly = !editable;
+          rowDomRefs[i].handle.style.display = editable ? 'block' : 'none';
+        }
+      }
+
       function stopAutomation(customMsg) {
         isRunning = false;
         if (loopTimer) {
@@ -461,8 +1050,15 @@
           loopTimer = null;
         }
         releaseKeepAlive();
-        controlsWrap.style.display = 'flex';
-        actionBtn.textContent = '▶ Start Auto Go-Ahead';
+        toggleCustomBtn.style.display = 'flex';
+        if (isCustomMode) {
+          setCustomInputsEditable(true);
+          var cnt = getNonEmptyCustomCount();
+          actionBtn.textContent = '▶ Start Queue (' + cnt + ' ' + (cnt === 1 ? 'turn' : 'turns') + ')';
+        } else {
+          controlsWrap.style.display = 'flex';
+          actionBtn.textContent = '▶ Start Auto Go-Ahead';
+        }
         actionBtn.style.backgroundColor = '#E50914';
         statusEl.textContent = customMsg || '⏹ Stopped';
         statusEl.style.color = '#ffbe0b';
@@ -471,7 +1067,6 @@
       function stepMachine() {
         if (!isRunning) return;
         var btnInfo = getAIStudioButtonState();
-        var promptStr = inpText.value.trim() || 'Go ahead';
 
         if (phase === 'READY_TO_SEND') {
           if (btnInfo.state === 'GENERATING') {
@@ -479,10 +1074,20 @@
             ticksInPhase = 0;
             return;
           }
+          var currentItem = activeQueue[completedCycles];
+          if (!currentItem) {
+            stopAutomation('✓ Completed all ' + totalCycles + ' turns!');
+            statusEl.style.color = '#00e676';
+            return;
+          }
           completedCycles++;
+          if (currentItem.rowIdx >= 0) {
+            rowStates[currentItem.rowIdx] = 'ACTIVE';
+            refreshRowBadge(currentItem.rowIdx);
+          }
           statusEl.textContent = '🚀 Sending ' + completedCycles + '/' + totalCycles + '...';
           statusEl.style.color = '#00e676';
-          injectAndSubmit(promptStr);
+          injectAndSubmit(currentItem.text);
           phase = 'WAIT_GEN_START';
           ticksInPhase = 0;
           idleConfirmTicks = 0;
@@ -516,6 +1121,13 @@
             idleConfirmTicks++;
             if (idleConfirmTicks >= 2) {
               idleConfirmTicks = 0;
+              if (completedCycles > 0) {
+                var finishedItem = activeQueue[completedCycles - 1];
+                if (finishedItem && finishedItem.rowIdx >= 0) {
+                  rowStates[finishedItem.rowIdx] = 'DONE';
+                  refreshRowBadge(finishedItem.rowIdx);
+                }
+              }
               if (completedCycles >= totalCycles) {
                 stopAutomation('✓ Completed all ' + totalCycles + ' turns!');
                 statusEl.style.color = '#00e676';
@@ -532,13 +1144,44 @@
           stopAutomation('⏹ Stopped by user');
           return;
         }
-        totalCycles = Math.max(1, parseInt(inpCount.value, 10) || 3);
+
+        activeQueue = [];
+        rowStates = {};
+
+        if (isCustomMode) {
+          for (var i = 0; i < customTotal; i++) {
+            refreshRowBadge(i);
+            var trimmed = (customPrompts[i] || '').trim();
+            if (trimmed.length > 0) {
+              activeQueue.push({ text: trimmed, rowIdx: i });
+            }
+          }
+          if (activeQueue.length === 0) {
+            statusEl.textContent = '⚠ Add at least 1 prompt first';
+            statusEl.style.color = '#ffbe0b';
+            return;
+          }
+          totalCycles = activeQueue.length;
+        } else {
+          totalCycles = Math.max(1, parseInt(inpCount.value, 10) || 3);
+          var singleStr = inpText.value.trim() || 'Go ahead';
+          for (var j = 0; j < totalCycles; j++) {
+            activeQueue.push({ text: singleStr, rowIdx: -1 });
+          }
+        }
+
         completedCycles = 0;
         ticksInPhase = 0;
         idleConfirmTicks = 0;
         isRunning = true;
 
-        controlsWrap.style.display = 'none';
+        toggleCustomBtn.style.display = 'none';
+        if (isCustomMode) {
+          setCustomInputsEditable(false);
+        } else {
+          controlsWrap.style.display = 'none';
+        }
+
         actionBtn.textContent = '⏹ Stop (' + totalCycles + ' turns)';
         actionBtn.style.backgroundColor = '#363c52';
         engageKeepAlive();
@@ -562,14 +1205,14 @@
     var link = document.getElementById('bm-link');
     link.href = bookmarkletHref;
 
-    // Trick 3: OS-aware shortcut pill
+    // OS-aware shortcut pill
     var isMac = /Mac|iPod|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
     if (isMac) {
       document.getElementById('shortcut-pill').innerHTML =
         'Bookmarks Bar hidden? Press <kbd>⌘</kbd> + <kbd>Shift</kbd> + <kbd>B</kbd>';
     }
 
-    // Trick 2: Intercept accidental clicks + copy fallback
+    // Intercept accidental clicks + copy fallback
     var feedbackEl = document.getElementById('click-feedback');
     var feedbackTimer = null;
 
