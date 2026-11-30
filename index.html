@@ -1,0 +1,605 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AI Studio Auto Go-Ahead // Installer</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #0f1015;
+      color: #f3f6ff;
+      font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .card {
+      background: #181a22;
+      border: 1px solid #2c3040;
+      border-radius: 12px;
+      padding: 40px 48px;
+      max-width: 520px;
+      width: 100%;
+      text-align: center;
+      box-shadow: 0 16px 48px rgba(0,0,0,0.6);
+    }
+    h1 {
+      font-size: 22px;
+      color: #00f0ff;
+      margin-bottom: 14px;
+      letter-spacing: 0.5px;
+    }
+    p {
+      color: #9aa4bf;
+      font-size: 14px;
+      line-height: 1.7;
+      margin-bottom: 20px;
+    }
+    .shortcut-pill {
+      display: inline-block;
+      background: #11131a;
+      border: 1px solid #2c3040;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 12px;
+      color: #9aa4bf;
+      margin-bottom: 24px;
+    }
+    kbd {
+      background: #232736;
+      border: 1px solid #3a4058;
+      border-bottom-width: 2px;
+      border-radius: 4px;
+      color: #f3f6ff;
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 6px;
+      margin: 0 2px;
+    }
+    .drag-btn {
+      display: inline-block;
+      background: #E50914;
+      color: #ffffff;
+      text-decoration: none;
+      font-weight: 700;
+      font-size: 16px;
+      padding: 14px 28px;
+      border-radius: 8px;
+      border: 1px solid #ff3b45;
+      box-shadow: 0 6px 20px rgba(229, 9, 20, 0.4);
+      cursor: grab;
+      transition: transform 0.15s ease, background 0.15s ease;
+      user-select: none;
+    }
+    .drag-btn:hover {
+      background: #ff1a25;
+      transform: translateY(-2px);
+    }
+    .drag-btn:active {
+      cursor: grabbing;
+    }
+    @keyframes shake {
+      0%, 100% { transform: translateX(0); }
+      20%, 60% { transform: translateX(-6px); }
+      40%, 80% { transform: translateX(6px); }
+    }
+    .shake {
+      animation: shake 0.35s ease;
+    }
+    .feedback {
+      min-height: 18px;
+      margin-top: 14px;
+      font-size: 12px;
+      color: #ffbe0b;
+      opacity: 0;
+      transition: opacity 0.2s ease;
+    }
+    .feedback.visible {
+      opacity: 1;
+    }
+    .hint {
+      margin-top: 16px;
+      font-size: 12px;
+      color: #6c758f;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>⚡ AI Studio Auto Go-Ahead</h1>
+    <p>
+      1. Drag the red button below onto your <strong>Chrome Bookmarks Bar</strong> (delete any old version first).<br>
+      2. Open your AI Studio tab, click the bookmark, and hit <strong>Start</strong>!
+    </p>
+
+    <div class="shortcut-pill" id="shortcut-pill">
+      Bookmarks Bar hidden? Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>B</kbd>
+    </div>
+
+    <div>
+      <a id="bm-link" class="drag-btn" href="#">⚡ Auto Go-Ahead</a>
+    </div>
+
+    <div id="click-feedback" class="feedback"></div>
+
+    <div class="hint">
+      Scoped strictly to the bottom prompt bar Run / Stop button. Drag the HUD header to move it anywhere.
+    </div>
+  </div>
+
+  <script>
+    function aiStudioAutoDriver() {
+      var EXISTING_ID = 'bbo-aistudio-auto-hud';
+      var existing = document.getElementById(EXISTING_ID);
+      if (existing) {
+        existing.remove();
+        return;
+      }
+
+      var isRunning = false;
+      var totalCycles = 3;
+      var completedCycles = 0;
+      var phase = 'IDLE';
+      var ticksInPhase = 0;
+      var idleConfirmTicks = 0;
+      var loopTimer = null;
+      var wakeLockSentinel = null;
+      var audioCtx = null;
+
+      async function engageKeepAlive() {
+        try {
+          if ('wakeLock' in navigator && !wakeLockSentinel) {
+            wakeLockSentinel = await navigator.wakeLock.request('screen');
+          }
+        } catch (e) {}
+        try {
+          if (!audioCtx) {
+            var Ctx = window.AudioContext || window.webkitAudioContext;
+            audioCtx = new Ctx();
+            var osc = audioCtx.createOscillator();
+            var gain = audioCtx.createGain();
+            gain.gain.value = 0.00001;
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+            osc.start();
+          } else if (audioCtx.state === 'suspended') {
+            audioCtx.resume();
+          }
+        } catch (e) {}
+      }
+
+      function releaseKeepAlive() {
+        if (wakeLockSentinel) {
+          try { wakeLockSentinel.release(); } catch (e) {}
+          wakeLockSentinel = null;
+        }
+        if (audioCtx) {
+          try { audioCtx.close(); } catch (e) {}
+          audioCtx = null;
+        }
+      }
+
+      function getPromptBox() {
+        var candidates = Array.from(document.querySelectorAll('textarea'));
+        for (var i = 0; i < candidates.length; i++) {
+          var ta = candidates[i];
+          if (hud.contains(ta) || ta.offsetParent === null) continue;
+          var ph = (ta.getAttribute('placeholder') || '').toLowerCase();
+          var ar = (ta.getAttribute('aria-label') || '').toLowerCase();
+          if (ph.indexOf('prompt') !== -1 || ph.indexOf('start typing') !== -1 || ar.indexOf('prompt') !== -1) {
+            return ta;
+          }
+        }
+        for (var j = 0; j < candidates.length; j++) {
+          if (!hud.contains(candidates[j]) && candidates[j].offsetParent !== null) {
+            return candidates[j];
+          }
+        }
+        return null;
+      }
+
+      function getAIStudioButtonState() {
+        var ta = getPromptBox();
+        var taRect = ta ? ta.getBoundingClientRect() : null;
+
+        var runWrapperBtn = document.querySelector('ms-run-button button, button.run-button');
+        if (runWrapperBtn && runWrapperBtn.offsetParent !== null) {
+          var wTxt = (runWrapperBtn.textContent || '').replace(/\s+/g, ' ').trim();
+          var wAria = (runWrapperBtn.getAttribute('aria-label') || '').trim();
+          if (/\bStop\b/i.test(wTxt) || /\bStop\b/i.test(wAria)) {
+            return { state: 'GENERATING', btn: runWrapperBtn };
+          }
+          if (/\bRun\b/i.test(wTxt) || /\bRun\b/i.test(wAria)) {
+            return { state: 'IDLE', btn: runWrapperBtn };
+          }
+        }
+
+        var buttons = Array.from(document.querySelectorAll('button'));
+        var runBtn = null;
+        var stopBtn = null;
+
+        for (var i = 0; i < buttons.length; i++) {
+          var btn = buttons[i];
+          if (hud.contains(btn) || btn.offsetParent === null) continue;
+
+          if (taRect) {
+            var bRect = btn.getBoundingClientRect();
+            if (Math.abs(bRect.bottom - taRect.bottom) > 160) continue;
+          }
+
+          var txt = (btn.textContent || '').replace(/\s+/g, ' ').trim();
+          var aria = (btn.getAttribute('aria-label') || '').trim();
+
+          if (/^Run\b/i.test(txt) || /\bRun\s+Ctrl/i.test(txt) || /^Run\b/i.test(aria)) {
+            runBtn = btn;
+          } else if (/^Stop$/i.test(txt) || /\bStop\b/i.test(txt) && txt.length <= 12) {
+            stopBtn = btn;
+          }
+        }
+
+        if (runBtn)  return { state: 'IDLE', btn: runBtn };
+        if (stopBtn) return { state: 'GENERATING', btn: stopBtn };
+        return { state: 'IDLE', btn: null };
+      }
+
+      function injectAndSubmit(textToSend) {
+        var ta = getPromptBox();
+        if (!ta) return false;
+
+        ta.focus();
+        var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+        setter.call(ta, textToSend);
+        ta.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, composed: true, data: textToSend, inputType: 'insertText' }));
+        ta.dispatchEvent(new Event('change', { bubbles: true }));
+
+        setTimeout(function() {
+          var info = getAIStudioButtonState();
+          if (info.btn && !info.btn.disabled) {
+            info.btn.click();
+          }
+          setTimeout(function() {
+            var currentTa = getPromptBox();
+            if (currentTa && currentTa.value.trim().length > 0) {
+              var retryInfo = getAIStudioButtonState();
+              if (retryInfo.btn && !retryInfo.btn.disabled) {
+                retryInfo.btn.click();
+              }
+              currentTa.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, ctrlKey: true, bubbles: true, cancelable: true }));
+            }
+          }, 250);
+        }, 200);
+        return true;
+      }
+
+      var hud = document.createElement('div');
+      hud.id = EXISTING_ID;
+      Object.assign(hud.style, {
+        position: 'fixed',
+        top: '16px',
+        right: '20px',
+        zIndex: '2147483647',
+        backgroundColor: '#14161e',
+        border: '1px solid #363c52',
+        borderRadius: '10px',
+        padding: '12px 16px',
+        color: '#f3f6ff',
+        fontFamily: 'Segoe UI, sans-serif',
+        fontSize: '13px',
+        boxShadow: '0 10px 30px rgba(0,0,0,0.75)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '10px',
+        minWidth: '255px'
+      });
+
+      var topBar = document.createElement('div');
+      Object.assign(topBar.style, {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '10px',
+        cursor: 'grab',
+        userSelect: 'none'
+      });
+
+      var titleEl = document.createElement('span');
+      titleEl.textContent = '⚡ AI Studio Auto-Driver';
+      Object.assign(titleEl.style, {
+        fontWeight: '700',
+        color: '#00f0ff',
+        fontSize: '13px'
+      });
+
+      var closeBtn = document.createElement('button');
+      closeBtn.textContent = '✕';
+      Object.assign(closeBtn.style, {
+        background: 'none',
+        border: 'none',
+        color: '#9aa4bf',
+        cursor: 'pointer',
+        fontSize: '14px',
+        padding: '0 4px'
+      });
+      closeBtn.onclick = function() {
+        stopAutomation();
+        hud.remove();
+      };
+
+      topBar.onmousedown = function(e) {
+        if (e.target === closeBtn || e.button !== 0) return;
+        e.preventDefault();
+        var rect = hud.getBoundingClientRect();
+        hud.style.right = 'auto';
+        hud.style.bottom = 'auto';
+        hud.style.left = rect.left + 'px';
+        hud.style.top = rect.top + 'px';
+        topBar.style.cursor = 'grabbing';
+        var offsetX = e.clientX - rect.left;
+        var offsetY = e.clientY - rect.top;
+
+        function onMouseMove(ev) {
+          var newLeft = ev.clientX - offsetX;
+          var newTop = ev.clientY - offsetY;
+          var maxLeft = Math.max(0, window.innerWidth - hud.offsetWidth);
+          var maxTop = Math.max(0, window.innerHeight - hud.offsetHeight);
+          newLeft = Math.max(0, Math.min(newLeft, maxLeft));
+          newTop = Math.max(0, Math.min(newTop, maxTop));
+          hud.style.left = newLeft + 'px';
+          hud.style.top = newTop + 'px';
+        }
+
+        function onMouseUp() {
+          topBar.style.cursor = 'grab';
+          document.removeEventListener('mousemove', onMouseMove);
+          document.removeEventListener('mouseup', onMouseUp);
+        }
+
+        document.addEventListener('mousemove', onMouseMove);
+        document.addEventListener('mouseup', onMouseUp);
+      };
+
+      topBar.appendChild(titleEl);
+      topBar.appendChild(closeBtn);
+      hud.appendChild(topBar);
+
+      var controlsWrap = document.createElement('div');
+      Object.assign(controlsWrap.style, {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '8px'
+      });
+
+      var row1 = document.createElement('div');
+      Object.assign(row1.style, {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '8px'
+      });
+      var lblText = document.createElement('span');
+      lblText.textContent = 'Prompt:';
+      lblText.style.color = '#9aa4bf';
+      var inpText = document.createElement('input');
+      inpText.type = 'text';
+      inpText.value = 'Go ahead';
+      Object.assign(inpText.style, {
+        backgroundColor: '#0f1015',
+        border: '1px solid #363c52',
+        color: '#ffffff',
+        padding: '5px 8px',
+        borderRadius: '5px',
+        width: '155px',
+        fontSize: '12px'
+      });
+      row1.appendChild(lblText);
+      row1.appendChild(inpText);
+
+      var row2 = document.createElement('div');
+      Object.assign(row2.style, {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '8px'
+      });
+      var lblCount = document.createElement('span');
+      lblCount.textContent = 'Repeats:';
+      lblCount.style.color = '#9aa4bf';
+      var inpCount = document.createElement('input');
+      inpCount.type = 'number';
+      inpCount.min = '1';
+      inpCount.max = '50';
+      inpCount.value = '3';
+      Object.assign(inpCount.style, {
+        backgroundColor: '#0f1015',
+        border: '1px solid #363c52',
+        color: '#ffffff',
+        padding: '5px 8px',
+        borderRadius: '5px',
+        width: '75px',
+        fontSize: '12px'
+      });
+      row2.appendChild(lblCount);
+      row2.appendChild(inpCount);
+
+      controlsWrap.appendChild(row1);
+      controlsWrap.appendChild(row2);
+      hud.appendChild(controlsWrap);
+
+      var statusEl = document.createElement('div');
+      statusEl.textContent = 'Ready (Watches Stop ➔ Run)';
+      Object.assign(statusEl.style, {
+        fontSize: '12px',
+        color: '#00e676',
+        fontWeight: '600'
+      });
+      hud.appendChild(statusEl);
+
+      var actionBtn = document.createElement('button');
+      actionBtn.textContent = '▶ Start Auto Go-Ahead';
+      Object.assign(actionBtn.style, {
+        backgroundColor: '#E50914',
+        color: '#ffffff',
+        border: 'none',
+        borderRadius: '6px',
+        padding: '8px 12px',
+        fontWeight: '700',
+        fontSize: '12px',
+        cursor: 'pointer'
+      });
+      hud.appendChild(actionBtn);
+
+      document.body.appendChild(hud);
+
+      function stopAutomation(customMsg) {
+        isRunning = false;
+        if (loopTimer) {
+          clearInterval(loopTimer);
+          loopTimer = null;
+        }
+        releaseKeepAlive();
+        controlsWrap.style.display = 'flex';
+        actionBtn.textContent = '▶ Start Auto Go-Ahead';
+        actionBtn.style.backgroundColor = '#E50914';
+        statusEl.textContent = customMsg || '⏹ Stopped';
+        statusEl.style.color = '#ffbe0b';
+      }
+
+      function stepMachine() {
+        if (!isRunning) return;
+        var btnInfo = getAIStudioButtonState();
+        var promptStr = inpText.value.trim() || 'Go ahead';
+
+        if (phase === 'READY_TO_SEND') {
+          if (btnInfo.state === 'GENERATING') {
+            phase = 'WAIT_TURN_DONE';
+            ticksInPhase = 0;
+            return;
+          }
+          completedCycles++;
+          statusEl.textContent = '🚀 Sending ' + completedCycles + '/' + totalCycles + '...';
+          statusEl.style.color = '#00e676';
+          injectAndSubmit(promptStr);
+          phase = 'WAIT_GEN_START';
+          ticksInPhase = 0;
+          idleConfirmTicks = 0;
+          return;
+        }
+
+        if (phase === 'WAIT_GEN_START') {
+          ticksInPhase++;
+          if (btnInfo.state === 'GENERATING') {
+            phase = 'WAIT_TURN_DONE';
+            ticksInPhase = 0;
+            idleConfirmTicks = 0;
+            statusEl.textContent = '⏳ AI Generating... (' + completedCycles + '/' + totalCycles + ' sent)';
+            statusEl.style.color = '#00f0ff';
+            return;
+          }
+          if (ticksInPhase >= 6) {
+            phase = 'WAIT_TURN_DONE';
+            ticksInPhase = 0;
+            idleConfirmTicks = 0;
+          }
+          return;
+        }
+
+        if (phase === 'WAIT_TURN_DONE') {
+          if (btnInfo.state === 'GENERATING') {
+            idleConfirmTicks = 0;
+            statusEl.textContent = '⏳ AI Generating... (' + completedCycles + '/' + totalCycles + ' sent)';
+            statusEl.style.color = '#00f0ff';
+          } else if (btnInfo.state === 'IDLE') {
+            idleConfirmTicks++;
+            if (idleConfirmTicks >= 2) {
+              idleConfirmTicks = 0;
+              if (completedCycles >= totalCycles) {
+                stopAutomation('✓ Completed all ' + totalCycles + ' turns!');
+                statusEl.style.color = '#00e676';
+                return;
+              }
+              phase = 'READY_TO_SEND';
+            }
+          }
+        }
+      }
+
+      actionBtn.onclick = function() {
+        if (isRunning) {
+          stopAutomation('⏹ Stopped by user');
+          return;
+        }
+        totalCycles = Math.max(1, parseInt(inpCount.value, 10) || 3);
+        completedCycles = 0;
+        ticksInPhase = 0;
+        idleConfirmTicks = 0;
+        isRunning = true;
+
+        controlsWrap.style.display = 'none';
+        actionBtn.textContent = '⏹ Stop (' + totalCycles + ' turns)';
+        actionBtn.style.backgroundColor = '#363c52';
+        engageKeepAlive();
+
+        var initial = getAIStudioButtonState();
+        if (initial.state === 'GENERATING') {
+          phase = 'WAIT_TURN_DONE';
+          statusEl.textContent = '⏳ Waiting for current turn to finish...';
+        } else {
+          phase = 'READY_TO_SEND';
+        }
+
+        stepMachine();
+        loopTimer = setInterval(stepMachine, 600);
+      };
+    }
+
+    // Build bookmarklet href
+    var singleLineCode = '(' + aiStudioAutoDriver.toString().replace(/\s+/g, ' ') + ')();void 0;';
+    var bookmarkletHref = 'javascript:' + encodeURIComponent(singleLineCode);
+    var link = document.getElementById('bm-link');
+    link.href = bookmarkletHref;
+
+    // Trick 3: OS-aware shortcut pill
+    var isMac = /Mac|iPod|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+    if (isMac) {
+      document.getElementById('shortcut-pill').innerHTML =
+        'Bookmarks Bar hidden? Press <kbd>⌘</kbd> + <kbd>Shift</kbd> + <kbd>B</kbd>';
+    }
+
+    // Trick 2: Intercept accidental clicks + copy fallback
+    var feedbackEl = document.getElementById('click-feedback');
+    var feedbackTimer = null;
+
+    link.addEventListener('click', function(e) {
+      e.preventDefault();
+
+      link.classList.remove('shake');
+      void link.offsetWidth;
+      link.classList.add('shake');
+
+      var baseMsg = 'Drag this button up to your Bookmarks Bar — don\u2019t click it!';
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(bookmarkletHref).then(function() {
+          showFeedback(baseMsg + ' (Code also copied to clipboard.)');
+        }).catch(function() {
+          showFeedback(baseMsg);
+        });
+      } else {
+        showFeedback(baseMsg);
+      }
+    });
+
+    function showFeedback(msg) {
+      feedbackEl.textContent = msg;
+      feedbackEl.classList.add('visible');
+      clearTimeout(feedbackTimer);
+      feedbackTimer = setTimeout(function() {
+        feedbackEl.classList.remove('visible');
+      }, 4500);
+    }
+  </script>
+</body>
+</html>
